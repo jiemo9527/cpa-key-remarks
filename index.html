@@ -1,0 +1,62 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>密钥备注</title>
+<style>
+:root{color-scheme:light dark;--ink:light-dark(#172936,#e2eef5);--line:light-dark(#dce5ea,#344655);--accent:light-dark(#006e64,#6fe1c8);--bg:light-dark(#f6f9fa,#111920)}
+body{font:15px/1.6 system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:auto;padding:clamp(14px,3vw,36px);max-width:1050px}h1{margin:0;font-size:26px}small,code{color:var(--accent)}
+p{margin:6px 0 16px}button,input{border:1px solid var(--line);border-radius:9px;padding:9px 13px;font:inherit;background:Canvas;color:var(--ink);min-width:0;max-width:100%;box-sizing:border-box}
+button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.55}.primary{background:#00766b;color:white;border-color:transparent}nav,form,section{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input{flex:1 1 160px}article{background:Canvas;border:1px solid var(--line);padding:16px;margin:12px 0;border-radius:14px;overflow-wrap:anywhere}strong{margin-left:auto;font-size:14px;color:var(--accent)}
+[hidden]{display:none!important}#info{min-height:24px;margin:14px 0}code{font:600 14px monospace}button:focus-visible,input:focus-visible{outline:2px solid var(--accent)}
+</style><main><small>CPA / KEY REMARKS</small><h1>密钥备注</h1><p>服务器保存备注，打开此页自动补齐本地空白。两边不一致时请手动选择。</p>
+<form id="login"><input id="password" type="password" placeholder="管理密钥（仅本次连接）" aria-label="管理密钥" autocomplete="off" required><button id="connect" class="primary">连接</button></form>
+<div id="info" role="status"></div><div id="workspace" hidden><nav><input id="query" aria-label="搜索" placeholder="搜索备注或密钥片段"><button id="pull">重新读取</button><button id="fill">上传本地缺失项</button><button id="download">导出</button><button id="upload">导入</button><input id="file" type="file" accept=".json" hidden></nav><div id="list"></div></div></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),enc=new TextEncoder(),endpoint='/v0/management/plugins/key-remarks/names';
+const salt=enc.encode('cli-proxy-api-webui::secure-storage|'+location.host);
+function xor(b){return b.map((x,i)=>x^salt[i%salt.length])}
+function read(k){const v=localStorage.getItem(k);if(!v)return {};
+ return JSON.parse(v.startsWith('enc::v2::')?new TextDecoder('utf-8',{fatal:true}).decode(xor(Uint8Array.from(atob(v.slice(9)),x=>x.charCodeAt(0)))):v)}
+function write(v){const b=xor(enc.encode(JSON.stringify(v)));let s='';for(const c of b)s+=String.fromCharCode(c);localStorage.setItem(slot,'enc::v2::'+btoa(s))}
+async function hash(s){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(s))),x=>x.toString(16).padStart(2,'0')).join('')}
+let token='',base=location.origin,slot='',rows=[],names={},etag='',busy=false;
+function note(v){$('info').textContent=v}
+async function run(fn){if(busy)return;busy=true;$('workspace').inert=true;
+ try{await fn()}catch(e){note('操作未完成：'+e.message+'。请重新读取确认。')}finally{busy=false;$('workspace').inert=false}}
+async function request(path,data){const headers={Authorization:'Bearer '+token};if(data)Object.assign(headers,{'Content-Type':'application/json','If-Match':etag});
+ const r=await fetch(path,{method:data?'PUT':'GET',headers,body:data?JSON.stringify(data):undefined,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(12000)});
+ if(!r.ok)throw Error(r.status===412?'412 服务器已更新，请重新读取':'HTTP '+r.status);return [await r.json(),r.headers.get('etag')]}
+function check(v){if(!v||Array.isArray(v)||typeof v!=='object'||Object.entries(v).some(([k,x])=>!/^[a-f0-9]{64}$/.test(k)||typeof x!=='string'||!x.trim()||x.length>160))throw Error('备注格式不兼容');return v}
+function local(){return check(read(slot))}
+async function load(){
+ $('workspace').hidden=true;note('正在读取…');if(!crypto.subtle)throw Error('请使用 HTTPS');
+ const [keys]=await request('/v8/management/config/access/api-keys');if(!Array.isArray(keys)||keys.some(k=>typeof k!=='string'||!k.trim()))throw Error('密钥列表格式不兼容');
+ const [v,t]=await request(endpoint);if(!t)throw Error('缺少版本标记');names=check(v);etag=t;
+ rows=await Promise.all([...new Set(keys.map(k=>k.trim()))].map(async k=>({id:await hash('cli-proxy-api:caller-scope:v1\0'+k),fp:await hash(JSON.stringify(['api-key-name',base,k])),mask:k.length>12?k.slice(0,5)+'…'+k.slice(-4):'短密钥 · '+(await hash(k)).slice(0,6)})));
+ const l=local();let count=0;for(const r of rows)if(names[r.id]&&!l[r.fp]){l[r.fp]=names[r.id];count++}if(count)write(l);
+ $('login').hidden=true;$('workspace').hidden=false;render();note(`共 ${rows.length} 个密钥 · 本次恢复 ${count} 条`)}
+async function save(next,changes=[]){const l=local();for(const [r,prev] of changes)if((l[r.fp]||'')!==prev)throw Error('本地备注已变化');
+ const [v,t]=await request(endpoint,next);if(!t)throw Error('缺少版本标记');names=check(v);etag=t;
+ if(changes.length){const fresh=local();for(const [r,prev] of changes){if((fresh[r.fp]||'')!==prev)throw Error('服务器已保存，本地有新修改');if(names[r.id])fresh[r.fp]=names[r.id];else delete fresh[r.fp]}write(fresh)}render();note('服务器已保存')}
+function el(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
+function action(parent,text,fn){const b=el('button',text);b.onclick=()=>run(fn);parent.append(b);return b}
+function render(){const l=local(),list=$('list');list.replaceChildren();const all=[...rows,...Object.keys(names).filter(id=>!rows.some(r=>r.id===id)).map(id=>({id,mask:'已移除 · '+id.slice(0,10)}))];
+ for(const r of all){const a=names[r.id]||'',b=l[r.fp]||'',card=el('article',''),top=el('section',''),bar=el('section','');
+ const state=!r.fp?'孤立备注':a===b?(a?'已同步':'未备注'):b&&a?'有冲突':b?'仅本地':'仅服务器';
+ top.append(el('code',r.mask),el('strong',state));card.append(top,el('p',`服务器：${a||'—'}　 本地：${b||'—'}`),bar);list.append(card);
+ if(!r.fp){action(bar,'删除孤立备注',()=>{if(confirm('确认只删除这条备注？')){const n={...names};delete n[r.id];return save(n)}});continue}
+ const input=el('input','');input.value=a||b;input.maxLength=80;input.placeholder='输入备注';input.setAttribute('aria-label',r.mask+' 备注');bar.append(input);
+ action(bar,'保存',()=>{const x=input.value.trim();if(!x)throw Error('请填写备注或选择清除');if(a&&b&&a!==b&&!confirm('确认用输入内容统一两边的备注？'))return;return save({...names,[r.id]:x},[[r,b]])}).className='primary';
+ if(a&&a!==b)action(bar,'采用服务器',()=>{if(!b||confirm('覆盖当前本地备注？'))return save({...names},[[r,b]])});
+ if(b&&b!==a)action(bar,'采用本地',()=>{if(!a||confirm('覆盖服务器备注？'))return save({...names,[r.id]:b},[[r,b]])});
+ if(a||b)action(bar,'清除',()=>{if(confirm('删除两边的备注？不会删除密钥。')){const n={...names};delete n[r.id];return save(n,[[r,b]])}})
+ }filter()}
+function filter(){for(const c of $('list').children)c.hidden=!c.textContent.toLowerCase().includes($('query').value.trim().toLowerCase())}
+$('query').oninput=filter;$('pull').onclick=()=>run(load);
+$('fill').onclick=()=>run(()=>{const l=local(),n={...names};for(const r of rows)if(!n[r.id]&&l[r.fp])n[r.id]=l[r.fp];return save(n)});
+$('download').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(names,null,2)],{type:'application/json'}));a.download='remarks.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)};
+$('upload').onclick=()=>$('file').click();$('file').onchange=()=>run(async()=>{const f=$('file').files[0];$('file').value='';if(!f)return;if(f.size>524288)throw Error('文件过大');const v=check(JSON.parse(await f.text()));if(confirm('仅补齐服务器空白备注，不覆盖已有值。继续？')){await save({...v,...names});await load()}});
+$('login').onsubmit=e=>{e.preventDefault();token=$('password').value.trim();$('password').value='';run(load)};
+function init(){let state;try{state=read('cli-proxy-auth')?.state}catch{}if(state?.apiBase&&new URL(state.apiBase).origin===location.origin)base=state.apiBase;
+ slot='api-key-names:v1:'+base;if(localStorage.getItem('isLoggedIn')==='true'&&state?.apiBase===base&&state.managementKey){token=state.managementKey;run(load)}}
+window.addEventListener('storage',e=>{if(!e.key||['cli-proxy-auth','isLoggedIn'].includes(e.key))location.reload()});init();
+</script></html>
